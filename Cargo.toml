@@ -17,6 +17,7 @@ members = [
   "crates/oppa-transport",
   "crates/oppa-windows-print",
 ]
+exclude = ["third_party/tao", "third_party/wry"]
 resolver = "3"
 
 [workspace.package]
@@ -79,3 +80,10 @@ must_use_candidate = "allow"
 lto = true
 opt-level = "s"
 strip = true
+
+# Android activity-recreation fixes on the Tao and Wry releases pinned by
+# Tauri 2.11. See third_party/*/OPPA_PATCHES.md; remove once Tauri depends
+# on upstream releases that include them.
+[patch.crates-io]
+tao = { path = "third_party/tao" }
+wry = { path = "third_party/wry" }

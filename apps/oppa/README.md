@@ -93,11 +93,31 @@ HTTP 204 from either endpoint means no update is available. Development builds d
 Desktop installation downloads first, then calls `prepare_for_update` to stop the agent and close the gateway
 connection, then installs and relaunches. Durable jobs and outbound reports are recovered on the next start.
 
+## Android interface lifecycle
+
+On Android the agent runtime belongs to the process, while the interface belongs to an activity
+that the system may destroy and recreate, for example when the task is removed from Recents while
+the foreground service keeps printing. `src-tauri/src/ui_lifecycle.rs` is a pure, tested state
+machine that the mobile host drives with generation-tagged activity events from the mobile plugin:
+
+- each recreated activity gets its own window, labelled `main-<generation>-<attempt>`, because Wry
+  keys global IPC and asset handlers by label and the replaced activity may be destroyed after its
+  successor was created;
+- duplicate, reordered and stale activity events are discarded, and configuration changes keep the
+  existing window, which Wry reattaches to the new activity;
+- a window counts as restored only when its frontend calls `report_interface_ready` over IPC;
+  otherwise it is replaced, at most three times per activity;
+- transitions are logged once each in the diagnostics log and in logcat (`oppa-ui:` lines).
+
+The agent, its gateway connection, job processing and stored credentials are never touched by
+interface recreation. `third_party/tao` and `third_party/wry` carry the upstream event-loop,
+main-thread and IPC fixes this relies on.
+
 ## Status
 
-Android: built and exercised on an Android 13 emulator (pairing, deep links, foreground service,
-Doze, activity recreation, process death recovery, updates over an existing install, raw TCP and
-virtual printing, PDF). iOS: implemented; simulator builds run in CI on macOS and need Xcode
+Android: built and exercised on Android 13 and Android 15 emulators (pairing, deep links, foreground
+service, Doze, activity recreation, process death recovery, updates over an existing install, raw TCP
+and virtual printing, PDF). iOS: implemented; simulator builds run in CI on macOS and need Xcode
 locally. Physical-device checks are listed in the mobile documentation.
 
 

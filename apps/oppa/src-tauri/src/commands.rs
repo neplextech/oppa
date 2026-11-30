@@ -596,3 +596,16 @@ pub fn simulate_deep_link(app: AppHandle, url: String) {
     #[cfg(not(debug_assertions))]
     let _ = (app, url);
 }
+
+/// Reports that the calling window's frontend rendered and reached the agent.
+///
+/// On Android this completes the restoration of an interface window for a
+/// recreated activity; elsewhere it only acknowledges the call.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri passes command arguments by value.
+pub fn report_interface_ready(app: AppHandle, webview: tauri::Webview) {
+    #[cfg(mobile)]
+    crate::mobile::interface_ready(&app, webview.label());
+    #[cfg(desktop)]
+    let _ = (app, webview);
+}

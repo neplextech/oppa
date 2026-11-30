@@ -50,6 +50,7 @@
     ".source",
     "turbo/generators/templates/**/*.hbs",
     "protocol/schema/openprinter.schema.json",
-    "apps/oppa/src-tauri/gen"
+    "apps/oppa/src-tauri/gen",
+    "third_party"
   ]
 }

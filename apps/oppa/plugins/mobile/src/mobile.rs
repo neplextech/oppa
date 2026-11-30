@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -36,14 +36,17 @@ tauri::ios_plugin_binding!(init_plugin_oppa_mobile);
 const NATIVE_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Extra time granted to discovery beyond the requested browse window.
 const DISCOVERY_GRACE: Duration = Duration::from_secs(5);
-/// Event fan-out capacity; slow consumers observe `Lagged` instead of blocking.
-const EVENT_CAPACITY: usize = 32;
+/// Event fan-out capacity; slow consumers observe `Lagged` instead of
+/// blocking and resynchronize from [`OppaMobile::live_activity`].
+const EVENT_CAPACITY: usize = 64;
 
 /// Process-wide handle to the Kotlin or Swift plugin instance.
 pub struct OppaMobile<R: Runtime> {
     handle: PluginHandle<R>,
     events: broadcast::Sender<MobileEvent>,
     attached: Arc<AtomicBool>,
+    /// Generation of the newest live Android activity; 0 when none is alive.
+    live_activity: Arc<AtomicU64>,
 }
 
 pub(crate) fn init<R: Runtime>(
@@ -65,6 +68,7 @@ pub(crate) fn init<R: Runtime>(
         handle,
         events,
         attached,
+        live_activity: Arc::new(AtomicU64::new(0)),
     };
     bridge.register_event_channel();
     Ok(bridge)
@@ -85,17 +89,51 @@ impl<R: Runtime> OppaMobile<R> {
         self.attached.load(Ordering::Acquire)
     }
 
+    /// Generation of the newest live Android activity, as last reported.
+    ///
+    /// Updated synchronously when native events arrive, so a consumer that
+    /// lagged behind the event stream can resynchronize from it.
+    pub fn live_activity(&self) -> Option<u64> {
+        match self.live_activity.load(Ordering::Acquire) {
+            0 => None,
+            generation => Some(generation),
+        }
+    }
+
     fn register_event_channel(&self) {
         let events = self.events.clone();
         let attached = Arc::clone(&self.attached);
+        let live_activity = Arc::clone(&self.live_activity);
         let channel = Channel::<serde_json::Value>::new(move |body| {
             let InvokeResponseBody::Json(json) = body else {
                 return Ok(());
             };
             if let Ok(event) = serde_json::from_str::<MobileEvent>(&json) {
+                // Only the destroy of the last live activity detaches: the
+                // replaced activity of a removed task may be destroyed after
+                // its successor was created.
                 match event {
-                    MobileEvent::ActivityAvailable => attached.store(true, Ordering::Release),
-                    MobileEvent::ActivityDestroyed => attached.store(false, Ordering::Release),
+                    MobileEvent::ActivityCreated { generation, .. } => {
+                        live_activity.fetch_max(generation, Ordering::AcqRel);
+                        attached.store(true, Ordering::Release);
+                    }
+                    MobileEvent::ActivityDestroyed {
+                        generation,
+                        live_activities,
+                        ..
+                    } => {
+                        if live_activities == 0 {
+                            live_activity.store(0, Ordering::Release);
+                        } else {
+                            let _ = live_activity.compare_exchange(
+                                generation,
+                                0,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            );
+                        }
+                        attached.store(live_activities > 0, Ordering::Release);
+                    }
                     _ => {}
                 }
                 let _ = events.send(event);

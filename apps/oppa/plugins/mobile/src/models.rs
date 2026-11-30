@@ -13,11 +13,32 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum MobileEvent {
-    /// An Android activity (and its web view) is available for plugin calls.
-    ActivityAvailable,
-    /// The last Android activity was destroyed; the process may continue in
-    /// the foreground service.
-    ActivityDestroyed,
+    /// An Android activity instance was created.
+    ///
+    /// Generations increase monotonically per process, so consumers can
+    /// discard duplicates and events that arrive after a newer activity.
+    #[serde(rename_all = "camelCase")]
+    ActivityCreated {
+        /// Process-unique, increasing activity generation (first is 1).
+        generation: u64,
+        /// The activity replaces one destroyed for a configuration change
+        /// and receives the existing web view from Wry.
+        restored_web_view: bool,
+    },
+    /// An Android activity instance was destroyed.
+    ///
+    /// The old activity of a removed task may be destroyed only after its
+    /// replacement was created; `live_activities` tells whether another
+    /// activity can still dispatch native calls.
+    #[serde(rename_all = "camelCase")]
+    ActivityDestroyed {
+        /// Generation of the destroyed activity.
+        generation: u64,
+        /// The activity is being recreated for a configuration change.
+        changing_configurations: bool,
+        /// Activities still alive after this one.
+        live_activities: u32,
+    },
     /// The visible UI returned to the foreground.
     Foregrounded,
     /// The visible UI moved to the background.
@@ -120,6 +141,31 @@ mod tests {
             serde_json::from_str(r#"{"type":"networkAvailable"}"#).expect("event");
         assert_eq!(event, MobileEvent::NetworkAvailable);
         assert!(serde_json::from_str::<MobileEvent>(r#"{"type":"printed"}"#).is_err());
+        let event: MobileEvent = serde_json::from_str(
+            r#"{"type":"activityCreated","generation":4,"restoredWebView":false}"#,
+        )
+        .expect("event");
+        assert_eq!(
+            event,
+            MobileEvent::ActivityCreated {
+                generation: 4,
+                restored_web_view: false
+            }
+        );
+        let event: MobileEvent = serde_json::from_str(
+            r#"{"type":"activityDestroyed","generation":3,"changingConfigurations":false,"liveActivities":1}"#,
+        )
+        .expect("event");
+        assert_eq!(
+            event,
+            MobileEvent::ActivityDestroyed {
+                generation: 3,
+                changing_configurations: false,
+                live_activities: 1
+            }
+        );
+        // Events without a generation cannot be ordered and are rejected.
+        assert!(serde_json::from_str::<MobileEvent>(r#"{"type":"activityCreated"}"#).is_err());
     }
 
     #[test]

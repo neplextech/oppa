@@ -304,6 +304,17 @@ export function toProtocolPrintSettings(settings: PdfPrintSettings): Record<stri
 }
 
 export const agentClient = {
+  /**
+   * Tells the agent host that this window rendered and can reach it over IPC.
+   *
+   * On Android the host waits for this before it treats an interface window
+   * recreated for a new activity as restored.
+   */
+  async reportInterfaceReady(): Promise<void> {
+    if (!isTauri()) return;
+    await command<null>('report_interface_ready');
+  },
+
   async subscribe(onChange: () => void): Promise<() => void> {
     if (!isTauri()) {
       return () => undefined;

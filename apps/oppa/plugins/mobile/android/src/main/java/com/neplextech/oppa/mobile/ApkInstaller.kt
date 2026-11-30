@@ -1,6 +1,5 @@
 package com.neplextech.oppa.mobile
 
-import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInfo
@@ -20,8 +19,9 @@ import java.security.MessageDigest
  * installer failure. Installation always requires the user's approval.
  */
 internal object ApkInstaller {
-    fun install(activity: Activity, path: String) {
-        val context = activity.applicationContext
+    /** [launcher] is the live activity when one exists, else the application context. */
+    fun install(launcher: Context, path: String) {
+        val context = launcher.applicationContext
         val updates = File(context.cacheDir, UPDATE_DIRECTORY).canonicalFile
         val file = File(path).canonicalFile
         require(file.parentFile == updates && file.isFile) {
@@ -44,7 +44,7 @@ internal object ApkInstaller {
         val intent = Intent(Intent.ACTION_VIEW)
             .setDataAndType(uri, "application/vnd.android.package-archive")
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        activity.startActivity(intent)
+        launcher.startActivity(intent)
     }
 
     fun canRequestInstalls(context: Context): Boolean =

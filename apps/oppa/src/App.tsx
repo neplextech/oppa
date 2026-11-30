@@ -75,6 +75,11 @@ export default function App() {
     setDeveloperModeState(enabled);
   }
 
+  // Report once the first render committed, so the host knows this window works.
+  useEffect(() => {
+    agentClient.reportInterfaceReady().catch(() => undefined);
+  }, []);
+
   // Redirect bare root to overview
   useEffect(() => {
     if (!location.pathname || location.pathname === '/') {

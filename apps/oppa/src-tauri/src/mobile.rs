@@ -28,6 +28,7 @@ use crate::{
     models::OpenPrinterConnectionState,
     network_discovery::{self, DiscoveredNetworkPrinter, RawServiceEndpoint},
     service::{AgentService, JOBS_CHANGED_EVENT, PRINTERS_CHANGED_EVENT, STATE_CHANGED_EVENT},
+    ui_lifecycle::{UiAction, UiEvent, UiLifecycle, UiLog},
 };
 
 /// Window during which DNS-SD browsing collects results.
@@ -45,6 +46,40 @@ pub struct MobileHost {
     pending_update: tokio::sync::Mutex<Option<crate::updates::AndroidUpdateManifest>>,
     #[cfg(target_os = "android")]
     status_path: PathBuf,
+    /// Window events reported outside the native event stream.
+    ui_events: tokio::sync::mpsc::UnboundedSender<UiEvent>,
+}
+
+/// Interface window reports (page loads, frontend readiness) for the UI
+/// lifecycle coordinator.
+///
+/// Managed before setup runs: the setup window can load and report ready
+/// while the agent runtime is still initializing, before [`MobileHost`]
+/// exists. Reports are buffered until the coordinator starts.
+pub struct UiEventQueue {
+    sender: tokio::sync::mpsc::UnboundedSender<UiEvent>,
+    receiver: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<UiEvent>>>,
+}
+
+impl UiEventQueue {
+    /// Creates an empty queue.
+    pub fn new() -> Self {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            sender,
+            receiver: Mutex::new(Some(receiver)),
+        }
+    }
+
+    fn send(&self, event: UiEvent) {
+        let _ = self.sender.send(event);
+    }
+}
+
+fn queue_ui_event(app: &AppHandle, event: UiEvent) {
+    if let Some(queue) = app.try_state::<UiEventQueue>() {
+        queue.send(event);
+    }
 }
 
 /// Resolves sandboxed data, cache, and log directories from the runtime.
@@ -93,6 +128,15 @@ pub fn setup(app: &App, service: &Arc<AgentService>) {
         return;
     }
     let settings = tauri::async_runtime::block_on(MobileSettings::load(&service.storage));
+    // Reports buffered since the builder created the queue are kept; without
+    // a queue (never expected) the coordinator starts with an empty one.
+    let (ui_events, ui_receiver) = app
+        .try_state::<UiEventQueue>()
+        .and_then(|queue| {
+            let receiver = queue.receiver.lock().ok()?.take()?;
+            Some((queue.sender.clone(), receiver))
+        })
+        .unwrap_or_else(tokio::sync::mpsc::unbounded_channel);
     let host = Arc::new(MobileHost {
         settings: RwLock::new(settings),
         policy: Mutex::new(LifecyclePolicy::new(
@@ -103,10 +147,16 @@ pub fn setup(app: &App, service: &Arc<AgentService>) {
         pending_update: tokio::sync::Mutex::new(None),
         #[cfg(target_os = "android")]
         status_path: service.paths().cache_dir.join(STATUS_FILE),
+        ui_events,
     });
     app.manage(Arc::clone(&host));
 
-    spawn_event_loop(app.handle().clone(), Arc::clone(service), Arc::clone(&host));
+    spawn_event_loop(
+        app.handle().clone(),
+        Arc::clone(service),
+        Arc::clone(&host),
+        ui_receiver,
+    );
     spawn_status_observer(app.handle().clone(), Arc::clone(service), Arc::clone(&host));
 
     let handle = app.handle().clone();
@@ -159,18 +209,40 @@ async fn facts(service: &AgentService) -> AgentFacts {
     }
 }
 
-fn spawn_event_loop(app: AppHandle, service: Arc<AgentService>, host: Arc<MobileHost>) {
+fn spawn_event_loop(
+    app: AppHandle,
+    service: Arc<AgentService>,
+    host: Arc<MobileHost>,
+    mut ui_events: tokio::sync::mpsc::UnboundedReceiver<UiEvent>,
+) {
     let mut events = app.oppa_mobile().subscribe();
     let shutdown = service.shutdown.clone();
     tauri::async_runtime::spawn(async move {
+        // Owned by this task alone, so window decisions are serialized.
+        let mut ui = UiLifecycle::new();
+        // The first activity may have been reported before this task
+        // subscribed. The snapshot is read after subscribing, so nothing is
+        // missed; generations make the overlap idempotent.
+        resync_activity(&app, &service, &host, &mut ui).await;
         loop {
             let event = tokio::select! {
                 () = shutdown.cancelled() => break,
+                Some(event) = ui_events.recv() => {
+                    drive_ui(&app, &service, &host, &mut ui, event).await;
+                    continue;
+                }
                 event = events.recv() => event,
             };
             let event = match event {
                 Ok(event) => event,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    service.log.warn(
+                        "lifecycle",
+                        format!("Skipped {skipped} native lifecycle event(s); resynchronizing."),
+                    );
+                    resync_activity(&app, &service, &host, &mut ui).await;
+                    continue;
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             };
             let lifecycle_event = match event {
@@ -183,37 +255,202 @@ fn spawn_event_loop(app: AppHandle, service: Arc<AgentService>, host: Arc<Mobile
                 }
                 MobileEvent::StopRequested => LifecycleEvent::StopRequested,
                 MobileEvent::BackgroundTaskExpired => LifecycleEvent::BackgroundTaskExpired,
-                MobileEvent::ActivityAvailable => {
-                    restore_main_window(&app, &service);
+                MobileEvent::ActivityCreated {
+                    generation,
+                    restored_web_view,
+                } => {
+                    let event = UiEvent::ActivityCreated {
+                        generation,
+                        restored_web_view,
+                    };
+                    drive_ui(&app, &service, &host, &mut ui, event).await;
                     continue;
                 }
-                MobileEvent::ActivityDestroyed => continue,
+                MobileEvent::ActivityDestroyed {
+                    generation,
+                    changing_configurations,
+                    ..
+                } => {
+                    let event = UiEvent::ActivityDestroyed {
+                        generation,
+                        changing_configurations,
+                    };
+                    drive_ui(&app, &service, &host, &mut ui, event).await;
+                    continue;
+                }
             };
             handle_lifecycle(&app, &service, &host, lifecycle_event).await;
         }
     });
 }
 
-/// Rebuilds the web view window for an activity Android recreated while the
-/// process-owned runtime kept running. Without it the new activity has no
-/// window and stays blank. Events are handled one at a time on this task, so
-/// two notifications for the same activity cannot create two windows.
-fn restore_main_window(app: &AppHandle, service: &AgentService) {
-    if app.get_webview_window("main").is_some() {
-        return;
+/// Reconciles the coordinator with the native activity state after events
+/// were dropped. Generation ordering makes the replayed events idempotent.
+async fn resync_activity(
+    app: &AppHandle,
+    service: &AgentService,
+    host: &MobileHost,
+    ui: &mut UiLifecycle,
+) {
+    let event = match (app.oppa_mobile().live_activity(), ui.current_generation()) {
+        (Some(generation), _) => UiEvent::ActivityCreated {
+            generation,
+            restored_web_view: false,
+        },
+        (None, Some(generation)) => UiEvent::ActivityDestroyed {
+            generation,
+            changing_configurations: false,
+        },
+        (None, None) => return,
+    };
+    drive_ui(app, service, host, ui, event).await;
+}
+
+/// Feeds one event to the interface coordinator and performs its actions.
+///
+/// Window results are fed back immediately, so one call settles every
+/// consequence of the event. The agent runtime is never touched here.
+async fn drive_ui(
+    app: &AppHandle,
+    service: &AgentService,
+    host: &MobileHost,
+    ui: &mut UiLifecycle,
+    event: UiEvent,
+) {
+    let mut pending = std::collections::VecDeque::from([event]);
+    while let Some(event) = pending.pop_front() {
+        for action in ui.handle(event) {
+            match action {
+                UiAction::CreateWindow { generation, label } => {
+                    pending.push_back(create_window(app, generation, label).await);
+                }
+                UiAction::DestroyWindow { label } => {
+                    if let Some(window) = app.get_webview_window(&label) {
+                        let _ = window.destroy();
+                    }
+                }
+                UiAction::AwaitReady { generation, label } => {
+                    let sender = host.ui_events.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(crate::ui_lifecycle::READY_DEADLINE).await;
+                        let _ = sender.send(UiEvent::ReadyDeadline { generation, label });
+                    });
+                }
+                UiAction::Log(entry) => log_ui(service, &entry),
+            }
+        }
     }
-    match crate::create_main_window(app) {
-        Ok(()) => service
-            .log
-            .info("application", "Restored the interface for a new activity."),
-        Err(error) => service.log.warn(
-            "application",
+}
+
+/// Builds an interface window off the async workers; Tauri blocks the
+/// calling thread until its event loop created the window.
+async fn create_window(app: &AppHandle, generation: u64, label: String) -> UiEvent {
+    let handle = app.clone();
+    let name = label.clone();
+    let built =
+        tauri::async_runtime::spawn_blocking(move || crate::create_window(&handle, &name)).await;
+    match built {
+        Ok(Ok(())) => UiEvent::WindowCreated { generation, label },
+        Ok(Err(error)) => {
+            if let Some(service) = app.try_state::<Arc<AgentService>>() {
+                service.log.warn(
+                    "application",
+                    format!(
+                        "The interface window could not be created: {}",
+                        sanitize(&error.to_string())
+                    ),
+                );
+            }
+            UiEvent::WindowFailed { generation, label }
+        }
+        Err(_) => UiEvent::WindowFailed { generation, label },
+    }
+}
+
+/// Records interface lifecycle transitions: one line per transition, in the
+/// diagnostics log and, on Android, in logcat, where it remains readable when
+/// the interface itself cannot be shown.
+fn log_ui(service: &AgentService, entry: &UiLog) {
+    let (warning, message) = match *entry {
+        UiLog::Restoring {
+            generation,
+            attempt,
+        } => (
+            false,
+            format!("Creating the interface for activity {generation} (attempt {attempt})."),
+        ),
+        UiLog::Ready {
+            generation,
+            attempt,
+            recreated,
+        } => (
+            false,
+            if recreated {
+                format!("Restored the interface for activity {generation} (attempt {attempt}).")
+            } else {
+                format!("Interface ready for activity {generation}.")
+            },
+        ),
+        UiLog::Stale {
+            generation,
+            current,
+        } => (
+            false,
+            format!("Activity {generation} closed after activity {current} replaced it."),
+        ),
+        UiLog::PageLoad {
+            generation,
+            finished,
+        } => (
+            false,
             format!(
-                "The interface could not be restored: {}",
-                sanitize(&error.to_string())
+                "Interface page for activity {generation} {}.",
+                if finished {
+                    "finished loading"
+                } else {
+                    "started loading"
+                }
             ),
         ),
+        UiLog::GaveUp { generation } => (
+            true,
+            format!(
+                "The interface for activity {generation} did not load; reopen OPPA to retry. The agent keeps running."
+            ),
+        ),
+        UiLog::Detached { generation } => (
+            false,
+            format!("Activity {generation} closed; the agent continues without an interface."),
+        ),
+    };
+    #[cfg(target_os = "android")]
+    eprintln!("oppa-ui: {message}");
+    if warning {
+        service.log.warn("application", message);
+    } else {
+        service.log.info("application", message);
     }
+}
+
+/// Records a web view page-load transition for lifecycle diagnostics.
+pub fn page_load(app: &AppHandle, label: &str, finished: bool) {
+    queue_ui_event(
+        app,
+        UiEvent::PageLoad {
+            label: label.to_owned(),
+            finished,
+        },
+    );
+}
+
+/// Records that a window's frontend loaded and reached the agent over IPC.
+pub fn interface_ready(app: &AppHandle, label: &str) {
+    queue_ui_event(
+        app,
+        UiEvent::InterfaceReady {
+            label: label.to_owned(),
+        },
+    );
 }
 
 async fn handle_lifecycle(

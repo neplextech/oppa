@@ -10,3 +10,4 @@ pnpm-lock.yaml
 PLAN.md
 protocol/schema/openprinter.schema.json
 apps/oppa/src-tauri/gen
+third_party

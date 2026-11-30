@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/mobile-schema.json",
   "identifier": "mobile",
-  "description": "Capability for the main webview on Android and iOS. Window management, process control, and the desktop updater are not granted.",
-  "windows": ["main"],
+  "description": "Capability for the interface webview on Android and iOS. Android gives each recreated activity a window labelled main-<generation>-<attempt>. Window management, process control, and the desktop updater are not granted.",
+  "windows": ["main", "main-*"],
   "platforms": ["android", "iOS"],
   "permissions": ["core:default"]
 }

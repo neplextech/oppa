@@ -12,8 +12,6 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import android.webkit.WebView
-import androidx.appcompat.app.AppCompatActivity
-import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
 import app.tauri.PermissionState
 import app.tauri.annotation.Command
@@ -88,12 +86,13 @@ class OppaMobilePlugin(private val activity: Activity) : Plugin(activity) {
     override fun load(webView: WebView) {
         super.load(webView)
         registerNetworkCallback(context)
-        AgentBridge.send("activityAvailable")
     }
 
+    // Tauri delivers these callbacks process-wide to the plugin instance bound
+    // to the first activity. Activity availability is therefore reported by
+    // `OppaActivityHost` from each activity instance, not from here.
     override fun onResume() {
         super.onResume()
-        AgentBridge.send("activityAvailable")
         AgentBridge.send("foregrounded")
         // Starting a foreground service is only permitted while visible.
         startServiceIfWanted()
@@ -104,12 +103,6 @@ class OppaMobilePlugin(private val activity: Activity) : Plugin(activity) {
     override fun onPause() {
         super.onPause()
         AgentBridge.send("backgrounded")
-    }
-
-    override fun onDestroy(activity: AppCompatActivity) {
-        super.onDestroy(activity)
-        // A recreated activity reports `activityAvailable` again when it resumes.
-        AgentBridge.send("activityDestroyed")
     }
 
     @Command
@@ -203,17 +196,22 @@ class OppaMobilePlugin(private val activity: Activity) : Plugin(activity) {
             resolveBoolean(invoke, NotificationManagerCompat.from(context).areNotificationsEnabled())
             return
         }
-        if (activity.isDestroyed) {
-            // Tauri's permission launcher belongs to the destroyed first
-            // activity. Ask from the live one; onResume re-posts the
-            // notification once the user answers.
-            val current = AgentBridge.activity
-            if (current != null) {
-                ActivityCompat.requestPermissions(
-                    current, arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_REQUEST
-                )
-            }
+        val current = AgentBridge.activity
+        if (current == null) {
+            // No activity can show the prompt; report the current state.
             resolveBoolean(invoke, NotificationManagerCompat.from(context).areNotificationsEnabled())
+            return
+        }
+        if (current !== activity) {
+            // Tauri's permission launcher belongs to the first activity of the
+            // process, which was since replaced. Ask from the live activity;
+            // it forwards the answer through `OppaActivityHost`.
+            PermissionRequests.request(
+                current, Manifest.permission.POST_NOTIFICATIONS, NOTIFICATION_REQUEST
+            ) { granted ->
+                if (granted) AgentForegroundService.refreshNotification(context)
+                resolveBoolean(invoke, granted)
+            }
             return
         }
         requestPermissionForAlias("notifications", invoke, "notificationPermissionResult")
@@ -309,7 +307,7 @@ class OppaMobilePlugin(private val activity: Activity) : Plugin(activity) {
     fun installApk(invoke: Invoke) {
         val args = invoke.parseArgs(PathArgs::class.java)
         try {
-            ApkInstaller.install(AgentBridge.activity ?: activity, args.path)
+            ApkInstaller.install(AgentBridge.activity ?: context, args.path)
             invoke.resolve()
         } catch (error: IllegalArgumentException) {
             invoke.reject(error.message ?: "the update could not be verified")
@@ -333,11 +331,12 @@ class OppaMobilePlugin(private val activity: Activity) : Plugin(activity) {
 
     /**
      * Tauri binds plugins to the first activity, which may since have been
-     * recreated, so prefer the newest live activity and fall back to a new
-     * task from the application context.
+     * destroyed, so start from the newest live activity and otherwise from
+     * the application context in a new task.
      */
     private fun launch(intent: Intent): Boolean = try {
-        (AgentBridge.activity ?: activity).startActivity(intent)
+        val current = AgentBridge.activity ?: throw IllegalStateException("no live activity")
+        current.startActivity(intent)
         true
     } catch (error: Exception) {
         try {

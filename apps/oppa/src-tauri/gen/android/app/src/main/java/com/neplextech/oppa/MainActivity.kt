@@ -14,11 +14,31 @@ class MainActivity : TauriActivity() {
     // Leave the branded launch theme before any content is created.
     setTheme(R.style.Theme_oppa)
     enableEdgeToEdge()
+    // Give this instance a process-unique Wry activity id before Wry reads it.
+    OppaActivityHost.beforeActivityCreated(this, savedInstanceState)
     super.onCreate(savedInstanceState)
     applySystemInsets(findViewById(android.R.id.content))
     // The process may outlive this activity (foreground service). Tell the
-    // Rust host so it rebuilds the web view window for a recreated activity.
-    OppaActivityHost.onActivityCreated(this)
+    // Rust host so it gives a recreated activity its own web view window.
+    OppaActivityHost.onActivityCreated(this, id, savedInstanceState)
+  }
+
+  override fun onDestroy() {
+    // Reported first: Wry and Tauri release this activity's state below, and
+    // the Rust host must already know whether another activity remains.
+    OppaActivityHost.onActivityDestroyed(this)
+    super.onDestroy()
+  }
+
+  @Deprecated("Forwarded for prompts shown outside Tauri's launcher.")
+  override fun onRequestPermissionsResult(
+    requestCode: Int,
+    permissions: Array<out String>,
+    grantResults: IntArray
+  ) {
+    @Suppress("DEPRECATION")
+    super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    OppaActivityHost.onRequestPermissionsResult(requestCode, permissions, grantResults)
   }
 
   /** Paints the theme background until the page renders, avoiding a white flash. */

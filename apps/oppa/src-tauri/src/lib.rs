@@ -27,6 +27,7 @@ mod printer_catalog;
 mod runtime_owner;
 mod server_configuration;
 mod service;
+mod ui_lifecycle;
 mod updates;
 mod virtual_spooler;
 
@@ -70,6 +71,14 @@ pub fn run() {
 
             register_deep_links(app);
             Ok(())
+        });
+
+    #[cfg(mobile)]
+    let builder = builder
+        .manage(mobile::UiEventQueue::new())
+        .on_page_load(|webview, payload| {
+            let finished = matches!(payload.event(), tauri::webview::PageLoadEvent::Finished);
+            mobile::page_load(webview.app_handle(), webview.label(), finished);
         });
 
     #[cfg(desktop)]
@@ -126,6 +135,7 @@ pub fn run() {
             commands::request_local_network_access,
             commands::check_mobile_update,
             commands::install_mobile_update,
+            commands::report_interface_ready,
         ])
         .build(tauri::generate_context!())
         .expect("unrecoverable Tauri application failure")
@@ -171,18 +181,21 @@ fn desktop_plugins(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri:
 /// frame plugin over an undecorated window; Linux uses the custom webview
 /// title bar. Mobile windows fill the screen and carry no window chrome.
 ///
-/// A no-op while the window exists. On Android, Tauri drops the window when
-/// its activity is destroyed (for example when the task is swiped away while
-/// the foreground service keeps the process alive), so the mobile host calls
-/// this again for the recreated activity.
+/// A no-op while the window exists. On Android, a recreated activity gets a
+/// new window with its own label from the mobile host (see `ui_lifecycle`).
 pub(crate) fn create_main_window<M: Manager<tauri::Wry>>(app: &M) -> tauri::Result<()> {
+    create_window(app, ui_lifecycle::INITIAL_WINDOW_LABEL)
+}
+
+/// Creates the full-size interface window `label` unless it already exists.
+pub(crate) fn create_window<M: Manager<tauri::Wry>>(app: &M, label: &str) -> tauri::Result<()> {
     let product_name = oppa_product::embedded_product()
         .ok()
         .map_or_else(|| "OPPA".to_owned(), |p| p.product_name.clone());
-    if app.get_webview_window("main").is_some() {
+    if app.get_webview_window(label).is_some() {
         return Ok(());
     }
-    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::default());
+    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::default());
 
     #[cfg(desktop)]
     let builder = {
@@ -205,7 +218,7 @@ pub(crate) fn create_main_window<M: Manager<tauri::Wry>>(app: &M) -> tauri::Resu
     builder.build()?;
 
     #[cfg(all(debug_assertions, desktop))]
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = app.get_webview_window(label) {
         window.open_devtools();
     }
     Ok(())

@@ -47,6 +47,7 @@ export default tseslint.config(
       '**/target/**',
       'docs/scratchpad/**',
       'protocol/schema/openprinter.schema.json',
+      'third_party/**',
     ],
   },
   eslint.configs.recommended,

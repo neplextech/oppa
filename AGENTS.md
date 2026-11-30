@@ -27,6 +27,9 @@ this repository's generic protocol and agent layers.
 - `protocol`: generated JSON Schema and cross-language fixtures
 - `examples/node-server`: development-only end-to-end integration
 - `products`: compile-time branded product definitions and assets
+- `third_party`: upstream crates vendored only to carry small,
+  documented fixes (`OPPA_PATCHES.md` in each); remove a copy once the
+  pinned upstream release includes its fixes
 
 Do not add a crate, package, application, or service unless its
 responsibility cannot be represented cleanly by an existing unit and
