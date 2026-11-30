@@ -128,6 +128,9 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
 ```
 
+Release the app, the npm libraries, or both as described in
+`RELEASE.md`.
+
 Physical printers are not required in tests. Use virtual printers and
 mocks. Keep static/build validation distinct from a real Tauri launch
 or physical printer acceptance test.
