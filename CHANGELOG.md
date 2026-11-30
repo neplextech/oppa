@@ -2,6 +2,24 @@
 
 All notable changes to OPPA and OpenPrinter are documented here.
 
+## oppa-v0.4.3 — 2026-11-30
+
+### Bug Fixes
+
+- Restore the Android interface reliably when OPPA is reopened after
+  being removed from recents while the background agent keeps running,
+  including reopening from the notification and rapid reopening. Each
+  recreated screen gets its own interface window, stale lifecycle
+  events are ignored, and a window that fails to load is replaced a
+  bounded number of times. The agent, its server connection and queued
+  jobs are unaffected.
+- Fix an Android freeze ("isn't responding") and possible crashes when
+  the screen was recreated while print jobs were arriving, and "Agent
+  failed to start" errors right after recreation, through documented
+  patches to the bundled Tao and Wry libraries.
+- Show system prompts and settings from the visible Android screen
+  after it was recreated.
+
 ## oppa-v0.4.2, @openprinter/protocol 0.4.1, @openprinter/server 0.4.1 — 2026-11-26
 
 ### Bug Fixes
